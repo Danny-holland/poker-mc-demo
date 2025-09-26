@@ -1,0 +1,316 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8"/>
+  <title>Poker MC — Dealer control + WinAsDealer</title>
+  <style>
+    body{font-family:Arial;margin:20px}
+    .col{display:inline-block;vertical-align:top;width:30%;margin-right:2%}
+    input[type=text]{width:140px}
+    button{margin-top:6px}
+    .player-row{margin-bottom:6px;padding:6px;border:1px solid #eee;border-radius:6px}
+    .private{background:#f9f9f9;padding:6px;border-radius:4px}
+    table{border-collapse:collapse}
+    td,th{border:1px solid #ddd;padding:6px}
+  </style>
+</head>
+<body>
+  <h3>Poker MC — Dealer controls community; WinPctAsDealer included</h3>
+
+  <div>
+    <button id="create">Create Game</button>
+    <input id="gameId" placeholder="Game ID"/>
+    <button id="join">Join Game</button>
+  </div>
+  <hr/>
+
+  <div id="main" style="display:none">
+    <div class="col">
+      <h4>Player Panel</h4>
+      <div>
+        <label>Name <input id="name" value=""/></label><br/>
+        <label>Your Hole (comma) <input id="hole" placeholder="As,Kd"/></label><br/>
+        <label>PlayerId <input id="playerId" readonly/></label><br/>
+        <button id="submitHole">Submit Hole</button>
+        <button id="foldBtn">Fold/Unfold (current street)</button>
+      </div>
+      <div style="margin-top:12px">
+        <h5>Your private info</h5>
+        <div id="yourInfo" class="private"></div>
+      </div>
+    </div>
+
+    <div class="col">
+      <h4>Dealer Panel (only current button holder may set community / advance)</h4>
+      <div>
+        <label>Community (comma) <input id="community" placeholder="Ah,Kh,Qh"/></label><br/>
+        <button id="setCommunity">Set Community (dealer only)</button>
+        <button id="revealRoundBtn">Reveal This Round (dealer only)</button>
+        <button id="revealMatchBtn">Reveal Match (final)</button>
+        <br/><br/>
+        <button id="nextRound">Next Round</button>
+        <div style="margin-top:8px">
+          <canvas id="equityChart" width="400" height="220" style="display:none"></canvas>
+        </div>
+        <button id="downloadCsv">Download Match CSV</button>
+        <div style="margin-top:10px">
+          <label>Current Button: <span id="buttonInfo">(none)</span></label><br/>
+          <label>Advance Button (dealer only)</label><br/>
+          <input id="advRequester" placeholder="your playerId" style="width:140px"/>
+          <button id="advanceBtn">Advance Button</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="col">
+      <h4>Players (public view)</h4>
+      <div id="playersList"></div>
+
+      <h4>Round Probabilities (revealed rounds)</h4>
+      <div id="roundProbs"></div>
+
+      <h4>Game Log</h4>
+      <pre id="gamelog" style="height:220px;overflow:auto;background:#fafafa;padding:8px"></pre>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+  <script>
+    const socket = io();
+    let currentGame = null;
+    let me = { id: null, name: null };
+
+    function log(msg) {
+      const p = document.getElementById('gamelog');
+      p.textContent = new Date().toLocaleTimeString() + '  ' + msg + '\n' + p.textContent;
+    }
+
+    async function ensureName() {
+      const el = document.getElementById('name');
+      let n = (el.value || '').trim();
+      if (!n) {
+        n = prompt('Enter your display name','');
+        if (!n) return null;
+        el.value = n.trim();
+      }
+      return el.value.trim();
+    }
+
+    document.getElementById('create').onclick = async () => {
+      const name = await ensureName();
+      if (!name) { alert('Name required'); return; }
+      const r = await fetch('/games',{method:'POST'}).then(r=>r.json());
+      currentGame = r.id;
+      document.getElementById('gameId').value = r.id;
+      showMain();
+      log('Created game ' + r.id);
+    };
+
+    document.getElementById('join').onclick = async () => {
+      const name = await ensureName();
+      if (!name) { alert('Name required'); return; }
+      const id = document.getElementById('gameId').value.trim();
+      if (!id) { alert('Enter game ID'); return; }
+      const r = await fetch('/games/'+id+'/join',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({name})}).then(r=>r.json());
+      me.id = r.id; me.name = name;
+      document.getElementById('playerId').value = me.id;
+      currentGame = id;
+      socket.emit('joinRoom', id);
+      showMain();
+      refreshState();
+      log('Joined ' + id + ' as ' + name);
+    };
+
+    function showMain(){ document.getElementById('main').style.display = 'block'; }
+
+    document.getElementById('submitHole').onclick = async () => {
+      const hole = document.getElementById('hole').value.split(',').map(s=>s.trim()).filter(Boolean);
+      if (!me.id) return alert('Join first');
+      await fetch('/games/'+currentGame+'/hole',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({playerId:me.id,hole})});
+      log('Submitted hole');
+      refreshState();
+    };
+
+    // set community (sends requesterId so server can authorize)
+    document.getElementById('setCommunity').onclick = async () => {
+      if (!me.id) return alert('Join and be dealer to set community');
+      const cards = document.getElementById('community').value.split(',').map(s=>s.trim()).filter(Boolean);
+      const resp = await fetch('/games/'+currentGame+'/community',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({cards, requesterId:me.id})});
+      const data = await resp.json();
+      if (!resp.ok) {
+        alert(data?.error || 'Could not set community (you must be current button holder)');
+        return;
+      }
+      log('Community set: ' + (data.street || '') );
+      // server will broadcast communityUpdated
+    };
+
+    document.getElementById('revealRoundBtn').onclick = async () => {
+      if (!me.id) return alert('Join first');
+      const resp = await fetch('/games/'+currentGame+'/reveal',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({requesterId:me.id})});
+      const data = await resp.json().catch(()=>null);
+      if (!resp.ok) {
+        alert(data?.error || 'Could not reveal round (dealer only)');
+        return;
+      }
+      log('Round revealed (per-player probabilities)');
+      // server emits roundRevealed
+    };
+
+    document.getElementById('revealMatchBtn').onclick = async () => {
+      if (!me.id) return alert('Join first');
+      await fetch('/games/'+currentGame+'/endMatch',{method:'POST'});
+      log('Match final reveal requested');
+    };
+
+    document.getElementById('nextRound').onclick = async () => {
+      await fetch('/games/'+currentGame+'/nextRound',{method:'POST'}).then(r=>r.json());
+      document.getElementById('roundProbs').innerHTML = '';
+      log('Next round started');
+    };
+
+    document.getElementById('foldBtn').onclick = async () => {
+      if (!me.id) return alert('Join first');
+      const street = prompt('Which street are you folding at? preflop, flop, turn, river','preflop');
+      if (!street) return;
+      const st = await fetch('/games/'+currentGame+'/status?playerId='+me.id).then(r=>r.json());
+      const meP = st.players.find(p => p.id === me.id);
+      const newFold = !meP.folded;
+      await fetch('/games/'+currentGame+'/fold',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({playerId:me.id,folded:newFold,street})});
+      log((newFold ? 'Folded' : 'Unfolded') + ' at ' + street);
+      refreshState();
+    };
+
+    document.getElementById('downloadCsv').onclick = async () => {
+      if (!currentGame) return alert('Join first');
+      const resp = await fetch('/games/'+currentGame+'/export');
+      if (!resp.ok) return alert('No CSV');
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `poker_${currentGame}_match_summary.csv`;
+      document.body.appendChild(a);
+      a.click(); a.remove(); URL.revokeObjectURL(url);
+      log('Downloaded CSV');
+    };
+
+    // advance button: include requesterId so server authorizes (only current button may advance)
+    document.getElementById('advanceBtn').onclick = async () => {
+      const requesterId = me.id || document.getElementById('advRequester').value.trim();
+      if (!requesterId) return alert('Provide your playerId (or join first)');
+      const resp = await fetch('/games/'+currentGame+'/advanceButton',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({requesterId})});
+      const data = await resp.json().catch(()=>null);
+      if (!resp.ok) { alert(data?.error || 'Could not advance (must be dealer)'); return; }
+      log('Button advanced to index ' + data.index + ' (' + (data.name||data.playerId) + ')');
+      refreshState();
+    };
+
+    socket.on('communityUpdated', d => {
+      log('Community updated: ' + (d.street || ''));
+      refreshState();
+    });
+    socket.on('playerHoleSaved', () => refreshState());
+    socket.on('playerFolded', () => refreshState());
+    socket.on('newRound', () => refreshState());
+    socket.on('buttonUpdated', d => { log('Button updated: ' + (d.name||d.playerId)); refreshState(); });
+    socket.on('roundRevealed', d => {
+      renderRoundProbs(d.roundIndex, d.equitiesHistory);
+      log('Round revealed: per-player probabilities displayed');
+      refreshState();
+    });
+    socket.on('matchRevealed', d => {
+      log('Match revealed (final); download CSV for summary');
+      refreshState();
+    });
+
+    // Render per-round probabilities
+    function renderRoundProbs(roundIndex, equitiesHistory) {
+      const container = document.getElementById('roundProbs');
+      const title = document.createElement('h5');
+      title.textContent = `Round ${roundIndex} probabilities`;
+      container.prepend(title);
+      const streets = equitiesHistory.map(h => h.street);
+      const players = (equitiesHistory[0] && equitiesHistory[0].equities) ? Object.keys(equitiesHistory[0].equities) : [];
+      fetch('/games/'+currentGame+'/status?playerId='+ (me.id||'') ).then(r=>r.json()).then(g=>{
+        const playersNames = {}; g.players.forEach(p=>playersNames[p.id]=p.name);
+        const tbl = document.createElement('table');
+        const thead = document.createElement('thead');
+        const hdr = document.createElement('tr');
+        hdr.innerHTML = `<th>Player</th>` + streets.map(s => `<th>${s} Win %</th>`).join('') + streets.map(s => `<th>${s} Tie %</th>`).join('');
+        thead.appendChild(hdr); tbl.appendChild(thead);
+        const tbody = document.createElement('tbody');
+        players.forEach(pid => {
+          const row = document.createElement('tr');
+          const name = playersNames[pid] || pid;
+          const cells = [`<td><b>${name}</b></td>`];
+          equitiesHistory.forEach(h => {
+            const q = h.equities?.[pid];
+            cells.push(`<td>${q ? q.winPct : ''}</td>`);
+          });
+          equitiesHistory.forEach(h => {
+            const q = h.equities?.[pid];
+            cells.push(`<td>${q ? q.tiePct : ''}</td>`);
+          });
+          row.innerHTML = cells.join('');
+          tbody.appendChild(row);
+        });
+        tbl.appendChild(tbody);
+        container.prepend(tbl);
+      });
+    }
+
+    async function refreshState() {
+      if (!currentGame) return;
+      const url = '/games/' + currentGame + '/status' + (me.id ? '?playerId=' + me.id : '');
+      const g = await fetch(url).then(r=>r.json());
+      // players list
+      const playersList = document.getElementById('playersList');
+      playersList.innerHTML = '';
+      (g.players||[]).forEach(p=>{
+        const div = document.createElement('div');
+        div.className = 'player-row';
+        div.innerHTML = `<b>${p.name}</b> ${p.isYou ? '(you)' : ''} ${g.button && g.button.playerId===p.id ? '<span style="color:green">[Button]</span>' : '' }<br/> folded: ${p.folded ? 'yes' : 'no'}<br/> joinOrder:${p.joinOrder}`;
+        playersList.appendChild(div);
+      });
+      // show community (public)
+      const yi = document.getElementById('yourInfo');
+      yi.innerHTML = `Last local hole input: ${document.getElementById('hole').value || '(none)'}<br/> Round: ${g.round||0} Revealed: ${g.revealed? 'yes':'no'}<br/>Community: ${(g.community||[]).join(', ') || '(none)'}`;
+      // show button info
+      const btnEl = document.getElementById('buttonInfo');
+      if (g.button && g.button.name) btnEl.textContent = `${g.button.name} (index ${g.button.index})`;
+      else btnEl.textContent = '(none)';
+      // chart final only
+      renderChart(g);
+    }
+
+    // Chart (final only)
+    let equityChart = null;
+    function colorForIndex(i) {
+      const palette = ['#1f77b4','#ff7f0e','#2ca02c','#d62728','#9467bd','#8c564b'];
+      return palette[i % palette.length];
+    }
+    function renderChart(g) {
+      const canvas = document.getElementById('equityChart');
+      if (!g.revealed) { canvas.style.display='none'; return; }
+      canvas.style.display='block';
+      const history = g.equitiesHistory || [];
+      if (!history.length) return;
+      const streets = history.map(h => h.street);
+      const players = g.players || [];
+      const playerIds = players.map(p=>p.id);
+      const datasets = playerIds.map((pid,idx)=>{
+        const data = history.map(h => (h.equities && h.equities[pid]) ? h.equities[pid].winPct : 0);
+        return { label: players.find(p=>p.id===pid).name || pid, data, borderColor: colorForIndex(idx), backgroundColor:colorForIndex(idx), tension:0.2, fill:false };
+      });
+      const cfg = { type:'line', data:{ labels: streets, datasets }, options:{ responsive:true, scales:{ y: { beginAtZero:true, max:100 } } } };
+      if (equityChart) equityChart.destroy();
+      equityChart = new Chart(canvas, cfg);
+    }
+
+    setInterval(()=>{ if (currentGame) refreshState(); }, 3000);
+
+  </script>
+</body>
+</html>
